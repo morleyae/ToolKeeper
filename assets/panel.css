@@ -4,3 +4,6 @@
 [data-action="auto-captions"] { margin-top: 0; }
 
 body.function-search-open main { display: none; }
+main { padding-bottom: calc(var(--suite-footer-height) + 12px); }
+.text-case-buttons { grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 7px 0; }
+.text-case-buttons button { justify-content: center; border-color: var(--line); border-radius: 6px; background: var(--raised); color: var(--text); }

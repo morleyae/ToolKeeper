@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ToolKeeper</title>
-  <link rel="stylesheet" href="./assets/panel.css?v=17">
+  <link rel="stylesheet" href="./assets/panel.css?v=19">
   <link rel="stylesheet" href="./assets/suite.css?v=1">
   <link rel="stylesheet" href="./assets/license.css?v=1">
-  <link rel="stylesheet" href="./assets/scene-keeper.css?v=22">
+  <link rel="stylesheet" href="./assets/scene-keeper.css?v=23">
 </head>
 <body>
   <div id="license-gate" class="license-gate" role="dialog" aria-modal="true" aria-labelledby="license-gate-title" hidden>
@@ -87,7 +87,6 @@
           <span>Sort by In</span>
         </button>
         <button data-action="duplicate"><span>Duplicate</span></button>
-        <button data-action="rename"><span>Rename</span></button>
         <button data-action="reverse-order"><span>Reverse order</span></button>
       </div>
       <div class="button-grid two-column keyframe-actions-grid">
@@ -96,6 +95,27 @@
         <button data-action="invert"><span>Invert</span></button>
         <button data-action="trim-keyframes"><span>Trim to Keyframes</span></button>
       </div>
+      <div class="button-grid two-column other-actions-grid">
+        <h3 class="layer-subsection-heading">OTHER</h3>
+        <button data-action="face-center" title="Center the largest detected face at the current composition frame">
+          <span>Center Face</span>
+        </button>
+        <button data-action="face-track" title="Track and center the detected face from the playhead to the layer or work area end">
+          <span>Track Face</span>
+        </button>
+        <button data-action="find-bad" title="Find and mark bad frames in the composition"><span>Fix Bad Frames</span></button>
+      </div>
+    </section>
+
+    <section data-view="audio" aria-labelledby="vocal-isolator-heading">
+      <div class="section-heading"><h2 id="vocal-isolator-heading">VOCAL ISOLATOR</h2></div>
+      <p class="caption-panel-copy">Select one audio or video layer. Vocals and background are separated locally on this Mac.</p>
+      <p id="vocal-remover-status" role="status" aria-live="polite"></p>
+      <div class="button-grid two-column">
+        <button id="vocal-remover-vocals-run" type="button" class="primary-wide new-layer-button"><span>Remove Vocals</span></button>
+        <button id="vocal-remover-background-run" type="button" class="primary-wide new-layer-button"><span>Remove Background</span></button>
+      </div>
+      <button id="vocal-isolator-open-folder" type="button" class="wide"><span>Open Stem Folder</span></button>
     </section>
 
     <section data-view="audio" aria-labelledby="beat-heading">
@@ -174,9 +194,6 @@
     </section>
   </main>
 
-  <dialog id="rename-dialog">
-    <form method="dialog"><h2>Rename Layer</h2><label>Name<input id="rename-name" type="text"></label><div class="dialog-actions"><button value="cancel" class="secondary">Cancel</button><button id="rename-confirm" value="default" class="primary">Rename</button></div></form>
-  </dialog>
   <dialog id="save-text-style-dialog">
     <form id="save-text-style-form">
       <h2>Save Text Style</h2>
@@ -306,7 +323,5 @@
   <script src="./assets/updater.js?v=4"></script>
   <script src="./assets/panel.js?v=51"></script>
   <script src="./assets/components.js?v=1"></script>
-  <script src="./assets/beat-tracker.js?v=20261120a"></script>
-  <script src="./assets/toolkeeper-dev-beats.js?v=20261120a"></script>
 </body>
 </html>

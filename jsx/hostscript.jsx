@@ -1,3 +1,5 @@
+var tkFaceCenterTrackRenderState = null;
+
 function tkGetBeatMarkerLayerStatus() {
   var comp = tkSelectedComp();
   if (!comp) return "Open a composition and select one audio layer.";
@@ -95,6 +97,330 @@ function tkResizeSelectedPrecomps(width, height) {
   if (!resized) return "ERROR: Could not resize the selected precomps. " + failures.join(" | ");
   return "Resized " + resized + " precomp" + (resized === 1 ? "" : "s") + " to " + width + " x " + height + " px." +
     (failures.length ? " Failed: " + failures.join(" | ") : "");
+}
+
+function tkPrepareFaceCenterFrame() {
+  var comp = tkSelectedComp();
+  if (!comp) return "ERROR: Open a composition first.";
+  var selected = comp.selectedLayers || [];
+  if (selected.length !== 1) return "ERROR: Select exactly one layer in the timeline.";
+  var layer = selected[0];
+
+  var tempFolder = new Folder(Folder.temp.fsName);
+  var tempDir = new Folder(tempFolder.fsName + "/ToolKeeper-FaceCenter");
+  if (!tempDir.exists && !tempDir.create()) return "ERROR: Could not create the Face Center temporary folder.";
+  if (!tempDir.exists) return "ERROR: Could not access the Face Center temporary folder.";
+  var frameToken = new Date().getTime() + "-" + Math.floor(Math.random() * 1000000);
+  var tempFile = new File(tempDir.fsName + "/face-center-" + comp.id + "-" + comp.time.toFixed(4).replace(/\\./g, "-") + "-" + frameToken + ".png");
+
+  var states = [];
+  var renderError = "";
+  try {
+    for (var i = 1; i <= comp.numLayers; i++) {
+      var item = comp.layer(i);
+      states.push({ layer: item, enabled: item.enabled, solo: item.videoActive });
+      item.enabled = item === layer;
+    }
+    for (var renderAttempt = 0; renderAttempt < 3; renderAttempt++) {
+      try {
+        comp.saveFrameToPng(comp.time, tempFile);
+      } catch (e) {
+        renderError = e.toString();
+      }
+      if (tempFile.exists && tempFile.length > 0) break;
+      if (tempFile.exists) tempFile.remove();
+      $.sleep(100);
+    }
+  } catch (e) {
+    renderError = e.toString();
+  }
+  for (var restoreIndex = 0; restoreIndex < states.length; restoreIndex++) {
+    try { states[restoreIndex].layer.enabled = states[restoreIndex].enabled; } catch (restoreError) {}
+  }
+  if (renderError && (!tempFile.exists || tempFile.length <= 0)) {
+    if (tempFile.exists) tempFile.remove();
+    return "ERROR: Could not export the current frame: " + renderError;
+  }
+
+  if (!tempFile.exists || tempFile.length <= 0) {
+    if (tempFile.exists) tempFile.remove();
+    return "ERROR: The current frame could not be rendered.";
+  }
+  var payload = {
+    compId: comp.id,
+    layerId: layer.id,
+    tempPath: tempFile.fsName,
+    frameTime: comp.time,
+    compWidth: comp.width,
+    compHeight: comp.height
+  };
+  return "TK_FACE_CENTER|" + encodeURIComponent(JSON.stringify(payload));
+}
+
+function tkApplyFaceCenter(compId, layerId, faceCenterX, faceCenterY, imageWidth, imageHeight) {
+  var comp = tkSelectedComp();
+  if (!comp) return "ERROR: Open a composition first.";
+  if (String(comp.id) !== String(compId)) return "ERROR: The active composition changed. Run Face Center again.";
+
+  var layer = null;
+  for (var i = 1; i <= comp.numLayers; i++) {
+    if (String(comp.layer(i).id) === String(layerId)) {
+      layer = comp.layer(i);
+      break;
+    }
+  }
+  if (!layer) return "ERROR: The selected layer could no longer be found.";
+  if (!layer.property("ADBE Transform Group") || !layer.property("ADBE Transform Group").property("ADBE Position")) {
+    return "ERROR: The selected layer has no adjustable position.";
+  }
+
+  var scaleX = imageWidth > 0 ? comp.width / Number(imageWidth) : 1;
+  var scaleY = imageHeight > 0 ? comp.height / Number(imageHeight) : 1;
+  var faceX = Number(faceCenterX) * scaleX;
+  var faceY = Number(faceCenterY) * scaleY;
+  var positionProperty = layer.property("ADBE Transform Group").property("ADBE Position");
+  var offset;
+  try { offset = tkFaceCenterPositionOffset(layer, faceX, faceY, comp.width / 2, comp.time); }
+  catch (offsetError) { return "ERROR: Could not map the face center through the layer parent: " + offsetError.toString(); }
+
+  var position = positionProperty.value;
+  if (!(position instanceof Array) || position.length < 2) position = [position[0], position[1]];
+  var newPosition = position.slice();
+  newPosition[0] += offset[0];
+  newPosition[1] += offset[1];
+
+  try {
+    tkBeginUndo("Face Center Current Frame");
+    if (positionProperty.numKeys > 0) positionProperty.setValueAtTime(comp.time, newPosition);
+    else positionProperty.setValue(newPosition);
+    tkEndUndo();
+  } catch (e) {
+    try { tkEndUndo(); } catch (endError) {}
+    return "ERROR: Could not center the face: " + e.toString();
+  }
+  return "Centered the face at the current frame.";
+}
+
+function tkFaceCenterPositionOffset(layer, faceX, faceY, targetX, time) {
+  if (!layer.parent) return [targetX - faceX, 0];
+  var faceInParent = layer.parent.fromComp([faceX, faceY], time);
+  var targetInParent = layer.parent.fromComp([targetX, faceY], time);
+  if (!(faceInParent instanceof Array) || !(targetInParent instanceof Array) || faceInParent.length < 2 || targetInParent.length < 2) {
+    throw new Error("The parent transform did not return valid coordinates.");
+  }
+  return [targetInParent[0] - faceInParent[0], targetInParent[1] - faceInParent[1]];
+}
+
+function tkPrepareFaceCenterTrack(frameStep) {
+  tkRestoreFaceCenterTrackRenderState();
+  var comp = tkSelectedComp();
+  if (!comp) return "ERROR: Open a composition first.";
+  var selected = comp.selectedLayers || [];
+  if (selected.length !== 1) return "ERROR: Select exactly one layer in the timeline.";
+  var layer = selected[0];
+  var transform = layer.property("ADBE Transform Group");
+  var position = transform ? transform.property("ADBE Position") : null;
+  if (!position || position.dimensionsSeparated) return "ERROR: The selected layer needs a combined Position property.";
+
+  var frameDuration = comp.frameDuration;
+  var firstFrame = Math.ceil(Math.max(comp.time, layer.inPoint) / frameDuration - 0.000001);
+  var trackEnd = Math.min(layer.outPoint, comp.workAreaStart + comp.workAreaDuration, comp.duration);
+  var lastFrame = Math.ceil(trackEnd / frameDuration - 0.000001) - 1;
+  if (lastFrame < firstFrame) return "ERROR: The playhead, selected layer, and work area do not overlap.";
+  frameStep = Number(frameStep) || 1;
+  if (!isFinite(frameStep) || Math.floor(frameStep) !== frameStep || frameStep < 1) return "ERROR: Invalid face tracking frame interval.";
+  var frameCount = lastFrame - firstFrame + 1;
+  var sampleStride = frameStep;
+  var sampleCount = Math.ceil(frameCount / sampleStride);
+  if ((frameCount - 1) % sampleStride !== 0) sampleCount++;
+
+  var tempRoot = new Folder(Folder.temp.fsName + "/ToolKeeper-FaceCenter");
+  if (!tempRoot.exists && !tempRoot.create()) return "ERROR: Could not create the Face Center temporary folder.";
+  var frameToken = new Date().getTime() + "-" + Math.floor(Math.random() * 1000000);
+  var trackFolder = new Folder(tempRoot.fsName + "/track-" + comp.id + "-" + frameToken);
+  if (!trackFolder.create()) return "ERROR: Could not create a temporary folder for face tracking.";
+
+  var renderStates = [];
+  try {
+    for (var layerIndex = 1; layerIndex <= comp.numLayers; layerIndex++) {
+      var currentLayer = comp.layer(layerIndex);
+      renderStates.push({ layer: currentLayer, enabled: currentLayer.enabled });
+    }
+    tkFaceCenterTrackRenderState = {
+      compId: String(comp.id),
+      layerId: String(layer.id),
+      frameDir: trackFolder.fsName,
+      frameCount: frameCount,
+      sampleCount: sampleCount,
+      sampleStride: sampleStride,
+      keyframeStride: frameStep,
+      layers: renderStates
+    };
+    for (layerIndex = 0; layerIndex < renderStates.length; layerIndex++) {
+      renderStates[layerIndex].layer.enabled = renderStates[layerIndex].layer === layer;
+    }
+  } catch (stateError) {
+    tkRestoreFaceCenterTrackRenderState();
+    trackFolder.remove();
+    return "ERROR: Could not isolate the selected layer for tracking: " + stateError.toString();
+  }
+
+  return "TK_FACE_TRACK|" + encodeURIComponent(JSON.stringify({
+    compId: comp.id,
+    layerId: layer.id,
+    frameDir: trackFolder.fsName,
+    startFrame: firstFrame,
+    frameCount: frameCount,
+    sampleCount: sampleCount,
+    sampleStride: sampleStride,
+    keyframeStride: frameStep,
+    frameDuration: frameDuration,
+    compWidth: comp.width
+  }));
+}
+
+function tkRestoreFaceCenterTrackRenderState() {
+  var state = tkFaceCenterTrackRenderState;
+  tkFaceCenterTrackRenderState = null;
+  if (!state) return;
+  for (var i = 0; i < state.layers.length; i++) {
+    try { state.layers[i].layer.enabled = state.layers[i].enabled; } catch (restoreError) {}
+  }
+}
+
+function tkEndFaceCenterTrackRender() {
+  tkRestoreFaceCenterTrackRenderState();
+  return "Face tracking layer visibility restored.";
+}
+
+function tkExportFaceCenterTrackFrames(compId, layerId, frameDir, startFrame, frameIndex, frameCount, frameStride, frameDuration) {
+  var comp = tkSelectedComp();
+  if (!comp) { tkRestoreFaceCenterTrackRenderState(); return "ERROR: Open a composition first."; }
+  if (String(comp.id) !== String(compId)) {
+    tkRestoreFaceCenterTrackRenderState();
+    return "ERROR: The active composition changed. Run Track Face again.";
+  }
+  var renderState = tkFaceCenterTrackRenderState;
+  if (!renderState || renderState.compId !== String(compId) || renderState.layerId !== String(layerId) || renderState.frameDir !== String(frameDir)) {
+    tkRestoreFaceCenterTrackRenderState();
+    return "ERROR: The selected layer render state is no longer available. Run Track Face again.";
+  }
+  var layer = null;
+  for (var i = 1; i <= comp.numLayers; i++) {
+    if (String(comp.layer(i).id) === String(layerId)) { layer = comp.layer(i); break; }
+  }
+  if (!layer) return "ERROR: The selected layer could no longer be found.";
+
+  frameIndex = Number(frameIndex);
+  frameCount = Number(frameCount);
+    frameStride = Number(frameStride);
+  if (!isFinite(frameIndex) || Math.floor(frameIndex) !== frameIndex || frameIndex < 0 ||
+      !isFinite(frameCount) || Math.floor(frameCount) !== frameCount || frameCount < 1 || frameIndex + frameCount > renderState.sampleCount ||
+      frameStride !== renderState.sampleStride) {
+    tkRestoreFaceCenterTrackRenderState();
+    return "ERROR: Invalid tracking frame range.";
+  }
+  var folder = new Folder(frameDir);
+  if (!folder.exists) { tkRestoreFaceCenterTrackRenderState(); return "ERROR: The temporary tracking folder could not be found."; }
+  var renderError = "";
+  var failedFrame = frameIndex;
+  var skippedFrames = [];
+  try {
+    for (var offset = 0; offset < frameCount; offset++) {
+      var sampleIndex = frameIndex + offset;
+      failedFrame = Math.min(sampleIndex * frameStride, renderState.frameCount - 1);
+      var frameName = ("00000000" + failedFrame).slice(-8) + ".png";
+      var frameFile = new File(folder.fsName + "/" + frameName);
+      var frameTime = (Number(startFrame) + failedFrame) * Number(frameDuration);
+      var rendered = false;
+      var frameError = "";
+      for (var attempt = 0; attempt < 3; attempt++) {
+        try { comp.saveFrameToPng(frameTime, frameFile); } catch (renderException) { frameError = renderException.toString(); }
+        if (frameFile.exists && frameFile.length > 0) { rendered = true; break; }
+        if (frameFile.exists) frameFile.remove();
+        $.sleep(100);
+      }
+      if (!rendered) {
+        if (frameFile.exists) frameFile.remove();
+        skippedFrames.push(failedFrame);
+      }
+    }
+  } catch (e) {
+    renderError = e.toString();
+  }
+  if (renderError) {
+    var failedFile = new File(folder.fsName + "/" + ("00000000" + failedFrame).slice(-8) + ".png");
+    if (failedFile.exists) failedFile.remove();
+    tkRestoreFaceCenterTrackRenderState();
+    return "ERROR: Could not export tracking frame " + (failedFrame + 1) + ": " + renderError;
+  }
+  return "TK_FACE_TRACK_CHUNK|" + frameCount + "|" + skippedFrames.join(",");
+}
+
+function tkApplyFaceCenterTrack(compId, layerId, resultsPath, startFrame, frameDuration, keyframeStride) {
+  var comp = tkSelectedComp();
+  if (!comp) return "ERROR: Open a composition first.";
+  if (String(comp.id) !== String(compId)) return "ERROR: The active composition changed. Run Track Face again.";
+
+  var layer = null;
+  for (var i = 1; i <= comp.numLayers; i++) {
+    if (String(comp.layer(i).id) === String(layerId)) { layer = comp.layer(i); break; }
+  }
+  if (!layer) return "ERROR: The selected layer could no longer be found.";
+  var transform = layer.property("ADBE Transform Group");
+  var position = transform ? transform.property("ADBE Position") : null;
+  if (!position || position.dimensionsSeparated) return "ERROR: The selected layer needs a combined Position property.";
+
+  var resultFile = new File(resultsPath);
+  if (!resultFile.exists || !resultFile.open("r")) return "ERROR: Could not read the face tracking results.";
+  var results;
+  try { results = JSON.parse(resultFile.read()); } catch (parseError) { resultFile.close(); return "ERROR: Could not parse the face tracking results."; }
+  resultFile.close();
+  if (!(results instanceof Array) || !results.length) return "ERROR: No face tracking results were produced.";
+  keyframeStride = Number(keyframeStride) || 1;
+  if (!isFinite(keyframeStride) || Math.floor(keyframeStride) !== keyframeStride || keyframeStride < 1) return "ERROR: Invalid keyframe interval.";
+
+  var targetX = comp.width / 2;
+  var changes = [];
+  try {
+    for (i = 0; i < results.length; i++) {
+      if (i % keyframeStride !== 0) continue;
+      if (!results[i] || !isFinite(Number(results[i].centerX))) continue;
+      var time = (Number(startFrame) + i) * Number(frameDuration);
+      var currentPosition = position.valueAtTime(time, false);
+      if (!(currentPosition instanceof Array) || currentPosition.length < 2) throw new Error("Position values could not be read.");
+      var nextPosition = currentPosition.slice();
+      var scaleX = Number(results[i].width) > 0 ? comp.width / Number(results[i].width) : 1;
+      var scaleY = Number(results[i].height) > 0 ? comp.height / Number(results[i].height) : 1;
+      var faceX = Number(results[i].centerX) * scaleX;
+      var faceY = Number(results[i].centerY) * scaleY;
+      var offset = tkFaceCenterPositionOffset(layer, faceX, faceY, targetX, time);
+      nextPosition[0] += offset[0];
+      nextPosition[1] += offset[1];
+      changes.push({ time: time, value: nextPosition });
+    }
+    if (!changes.length) return "ERROR: No face was detected in the selected layer.";
+
+    tkBeginUndo("Track and Center Face");
+    for (i = 0; i < changes.length; i++) {
+      position.setValueAtTime(changes[i].time, changes[i].value);
+      var keyIndex = position.nearestKeyIndex(changes[i].time);
+      if (Math.abs(position.keyTime(keyIndex) - changes[i].time) > 0.000001) continue;
+      position.setInterpolationTypeAtKey(keyIndex, KeyframeInterpolationType.LINEAR, KeyframeInterpolationType.LINEAR);
+      position.setTemporalAutoBezierAtKey(keyIndex, false);
+      position.setTemporalContinuousAtKey(keyIndex, false);
+      if (position.isSpatial) {
+        position.setSpatialAutoBezierAtKey(keyIndex, false);
+        position.setSpatialContinuousAtKey(keyIndex, false);
+      }
+    }
+    tkEndUndo();
+  } catch (e) {
+    try { tkEndUndo(); } catch (endError) {}
+    return "ERROR: Could not apply face tracking: " + e.toString();
+  }
+  return "Tracked and centered the face across " + changes.length + " keyframe" + (changes.length === 1 ? "" : "s") +
+    (keyframeStride > 1 ? " at " + keyframeStride + "-frame intervals." : ".");
 }
 
 function tkSelectedComp() {
@@ -416,24 +742,85 @@ function tkFitSelectedToComp() {
 
 function tkCloneKeyframeEase(ease) { return ease; }
 
-function tkInvertProperty(property) {
+function tkPropertyHasSelectedKeys(property) {
+  if(!property||typeof property.numKeys!=="number"||property.numKeys<2)return false;
+  try { if(property.selectedKeys&&typeof property.selectedKeys.length=== "number"&&property.selectedKeys.length>0)return true; } catch(selectedError) {}
+  return false;
+}
+
+function tkHasSelectedKeyframes(group) {
+  if(!group||typeof group.numProperties!=="number")return false;
+  for(var i=1;i<=group.numProperties;i++){
+    var property=group.property(i);
+    if(!property)continue;
+    if(tkPropertyHasSelectedKeys(property))return true;
+    if(typeof property.numProperties=== "number"&&property.numProperties>0){if(tkHasSelectedKeyframes(property))return true;}
+  }
+  return false;
+}
+
+function tkInvertProperty(property, selectedOnly) {
   if (!property || property.numKeys < 2) return 0;
   var selected=[];
-  try { if(property.selectedKeys instanceof Array) selected=property.selectedKeys.slice(0); } catch(selectedError) {}
-  if(!selected.length){for(var a=1;a<=property.numKeys;a++)selected.push(a);}
+  if(selectedOnly){
+    try { if(property.selectedKeys&&typeof property.selectedKeys.length=== "number"){for(var s=0;s<property.selectedKeys.length;s++)selected.push(property.selectedKeys[s]);} } catch(selectedError) {}
+  }else{
+    for(var a=1;a<=property.numKeys;a++)selected.push(a);
+  }
   selected.sort(function(x,y){return x-y});
   if(selected.length<2)return 0;
   var snapshots=[];
-  for(var i=0;i<selected.length;i++){var index=selected[i];var snapshot={value:property.keyValue(index)};try{snapshot.inType=property.keyInInterpolationType(index);snapshot.outType=property.keyOutInterpolationType(index);}catch(interpolationError){}try{snapshot.temporalEase=property.getTemporalEaseAtKey(index);}catch(temporalError){}try{snapshot.spatial=property.getSpatialTangentsAtKey(index);}catch(spatialError){}snapshots.push(snapshot);}
-  var changed=0;
-  for(var j=0;j<selected.length;j++){var targetIndex=selected[j];var source=snapshots[selected.length-1-j];try{property.setValueAtKey(targetIndex,source.value);changed++;}catch(valueError){}try{if(source.inType!==undefined&&source.outType!==undefined)property.setInterpolationTypeAtKey(targetIndex,source.outType,source.inType);}catch(setInterpolationError){}try{if(source.temporalEase&&source.temporalEase.length>=2)property.setTemporalEaseAtKey(targetIndex,source.temporalEase[1],source.temporalEase[0]);}catch(setTemporalError){}try{if(source.spatial&&source.spatial.length>=2)property.setSpatialTangentsAtKey(targetIndex,source.spatial[1],source.spatial[0]);}catch(setSpatialError){}}
-  return changed;
+  for(var i=0;i<selected.length;i++){var index=selected[i];var snapshot={value:property.keyValue(index)};try{snapshot.inType=property.keyInInterpolationType(index);snapshot.outType=property.keyOutInterpolationType(index);}catch(interpolationError){}try{snapshot.inEase=property.keyInTemporalEase(index);snapshot.outEase=property.keyOutTemporalEase(index);}catch(temporalError){}try{snapshot.inSpatial=property.keyInSpatialTangent(index);snapshot.outSpatial=property.keyOutSpatialTangent(index);}catch(spatialError){}try{snapshot.temporalContinuous=property.keyTemporalContinuous(index);}catch(error){}try{snapshot.temporalAutoBezier=property.keyTemporalAutoBezier(index);}catch(error){}try{snapshot.spatialContinuous=property.keySpatialContinuous(index);}catch(error){}try{snapshot.spatialAutoBezier=property.keySpatialAutoBezier(index);}catch(error){}try{snapshot.roving=property.keyRoving(index);}catch(error){}snapshots.push(snapshot);}
+  var changed=false;
+  for(var j=0;j<selected.length;j++){var targetIndex=selected[j];var source=snapshots[selected.length-1-j];try{property.setValueAtKey(targetIndex,source.value);changed=true;}catch(valueError){}}
+  if(selected.length===2){
+    var first=snapshots[0], last=snapshots[1];
+    var firstIndex=selected[0], lastIndex=selected[1];
+    try{property.setInterpolationTypeAtKey(firstIndex,first.inType,last.inType);}catch(error){}
+    try{property.setInterpolationTypeAtKey(lastIndex,first.outType,last.outType);}catch(error){}
+    try{property.setTemporalEaseAtKey(firstIndex,tkCloneEase(first.inEase),tkCloneEase(last.inEase));}catch(error){}
+    try{property.setTemporalEaseAtKey(lastIndex,tkCloneEase(first.outEase),tkCloneEase(last.outEase));}catch(error){}
+    try{if(first.temporalContinuous!==undefined)property.setTemporalContinuousAtKey(firstIndex,first.temporalContinuous);if(last.temporalContinuous!==undefined)property.setTemporalContinuousAtKey(lastIndex,last.temporalContinuous);}catch(error){}
+    try{if(first.temporalAutoBezier!==undefined)property.setTemporalAutoBezierAtKey(firstIndex,first.temporalAutoBezier);if(last.temporalAutoBezier!==undefined)property.setTemporalAutoBezierAtKey(lastIndex,last.temporalAutoBezier);}catch(error){}
+    try{if(first.inSpatial!==undefined&&last.inSpatial!==undefined){property.setSpatialTangentsAtKey(firstIndex,first.inSpatial,tkNegateTangents(last.inSpatial));}}catch(error){}
+    try{if(first.outSpatial!==undefined&&last.outSpatial!==undefined){property.setSpatialTangentsAtKey(lastIndex,tkNegateTangents(first.outSpatial),last.outSpatial);}}catch(error){}
+    try{if(first.spatialContinuous!==undefined)property.setSpatialContinuousAtKey(firstIndex,first.spatialContinuous);if(last.spatialContinuous!==undefined)property.setSpatialContinuousAtKey(lastIndex,last.spatialContinuous);}catch(error){}
+    try{if(first.spatialAutoBezier!==undefined)property.setSpatialAutoBezierAtKey(firstIndex,first.spatialAutoBezier);if(last.spatialAutoBezier!==undefined)property.setSpatialAutoBezierAtKey(lastIndex,last.spatialAutoBezier);}catch(error){}
+  }else{
+    for(var k=0;k<selected.length;k++){
+      var targetIndex=selected[k];
+      var original=snapshots[k];
+      try{if(original.inType!==undefined&&original.outType!==undefined)property.setInterpolationTypeAtKey(targetIndex,original.inType,original.outType);}catch(setInterpolationError){}
+      try{property.setTemporalEaseAtKey(targetIndex,tkCloneEase(original.inEase),tkCloneEase(original.outEase));}catch(setTemporalError){}
+      try{if(original.temporalContinuous!==undefined)property.setTemporalContinuousAtKey(targetIndex,original.temporalContinuous);}catch(error){}
+      try{if(original.temporalAutoBezier!==undefined)property.setTemporalAutoBezierAtKey(targetIndex,original.temporalAutoBezier);}catch(error){}
+      try{if(original.inSpatial!==undefined&&original.outSpatial!==undefined)property.setSpatialTangentsAtKey(targetIndex,original.inSpatial,original.outSpatial);}catch(setSpatialError){}
+      try{if(original.spatialContinuous!==undefined)property.setSpatialContinuousAtKey(targetIndex,original.spatialContinuous);}catch(error){}
+      try{if(original.spatialAutoBezier!==undefined)property.setSpatialAutoBezierAtKey(targetIndex,original.spatialAutoBezier);}catch(error){}
+      try{if(original.roving!==undefined)property.setRovingAtKey(targetIndex,original.roving);}catch(error){}
+    }
+  }
+  return changed?1:0;
 }
 
-function tkInvertPropertyTree(group) {
+function tkCloneEase(eases) {
+  var result=[];
+  if(!eases||typeof eases.length!=="number")return result;
+  for(var i=0;i<eases.length;i++)result.push(new KeyframeEase(eases[i].speed,eases[i].influence));
+  return result;
+}
+
+function tkNegateTangents(tangent) {
+  if(!tangent)return tangent;
+  if(tangent instanceof Array){var result=[];for(var i=0;i<tangent.length;i++)result.push(-tangent[i]);return result;}
+  try{if(typeof tangent.length=== "number"){var result=[];for(var i=0;i<tangent.length;i++)result.push(-tangent[i]);return result;}}catch(error){}
+  return tangent;
+}
+
+function tkInvertPropertyTree(group, selectedOnly) {
   var changed=0;
   if(!group||typeof group.numProperties!=="number")return 0;
-  for(var i=1;i<=group.numProperties;i++){var property=group.property(i);if(!property)continue;if(typeof property.numProperties=== "number"&&property.numProperties>0)changed+=tkInvertPropertyTree(property);else{try{if(typeof property.numKeys=== "number"&&property.numKeys>=2)changed+=tkInvertProperty(property);}catch(propertyError){}}}
+  for(var i=1;i<=group.numProperties;i++){var property=group.property(i);if(!property)continue;if(typeof property.numProperties=== "number"&&property.numProperties>0)changed+=tkInvertPropertyTree(property,selectedOnly);else{try{if(typeof property.numKeys=== "number"&&property.numKeys>=2)changed+=tkInvertProperty(property,selectedOnly);}catch(propertyError){}}}
   return changed;
 }
 
@@ -444,8 +831,10 @@ function tkInvertKeyframes() {
     if(!comp) return "Select a composition first.";
     var layers=tkSelectedLayers();
     if(!layers.length) return "Select at least one layer.";
+    var selectedOnly=false;
+    for(var l=0;l<layers.length;l++){if(tkHasSelectedKeyframes(layers[l])){selectedOnly=true;break;}}
     var changed=0;
-    for(var i=0;i<layers.length;i++) changed+=tkInvertPropertyTree(layers[i]);
+    for(var i=0;i<layers.length;i++) changed+=tkInvertPropertyTree(layers[i],selectedOnly);
     tkEndUndo();
     if(!changed) return "No keyframes found in the selected layer"+(layers.length===1?"":"s")+".";
     return "Inverted "+changed+" keyframed property"+(changed===1?"":"s")+".";
@@ -477,7 +866,38 @@ function tkReverseLayerOrder() {
 }
 
 function tkSelectTextLayers() {
-  try { var comp=tkSelectedComp(); if(!comp) return "Select a composition first."; var count=0; for(var i=1;i<=comp.numLayers;i++){var l=comp.layer(i); if(l instanceof TextLayer){l.selected=true;count++;}} return count?"Selected "+count+" text layer"+(count===1?"":"s")+".":"No text layers found.";} catch(e){return "ERROR: "+e.toString();}
+  var comp = tkSelectedComp();
+  if (!comp) return "Select a composition first.";
+
+  var layerCount = comp.numLayers;
+  var count = 0;
+  var selectedCount = 0;
+  var renderingWasDisabled = app.disableRendering;
+  var renderingChanged = false;
+  try {
+    if (!renderingWasDisabled) {
+      app.disableRendering = true;
+      renderingChanged = true;
+    }
+    for (var i = 1; i <= layerCount; i++) {
+      var layer = comp.layer(i);
+      if (layer instanceof TextLayer) {
+        count++;
+        if (!layer.selected) {
+          layer.selected = true;
+          selectedCount++;
+        }
+      }
+    }
+  } catch (error) {
+    return "ERROR: " + error.toString();
+  } finally {
+    if (renderingChanged) {
+      try { app.disableRendering = renderingWasDisabled; } catch (restoreError) {}
+    }
+  }
+  return count ? "Selected " + count + " text layer" + (count === 1 ? "" : "s") +
+    (selectedCount ? "." : " (already selected).") : "No text layers found.";
 }
 
 function tkReverseTextLayers() {
@@ -905,6 +1325,7 @@ function tkGetSelectedAudioForCaptions() {
   var tempFile = new File(Folder.temp.fsName + "/ToolKeeper-Captions-" + (new Date().getTime()) + ".wav");
   var data = {
     compId: comp.id,
+    layerId: audioLayer.id,
     sourcePath: source.mainSource.file.fsName,
     sourceIn: sourceIn,
     duration: duration,
@@ -913,6 +1334,100 @@ function tkGetSelectedAudioForCaptions() {
     textStyle: textStyle
   };
   return "TK_CAPTION_AUDIO|" + encodeURIComponent(JSON.stringify(data));
+}
+
+function tkImportToolKeeperAudioStems(encodedPayload) {
+  var payload;
+  try {
+    payload = JSON.parse(decodeURIComponent(encodedPayload || "%7B%7D"));
+  } catch (parseError) {
+    return "ERROR: The separated audio information could not be read.";
+  }
+  var comp = app.project ? app.project.activeItem : null;
+  if (!(comp instanceof CompItem)) return "ERROR: Open a composition first.";
+  if (String(comp.id) !== String(payload.compId)) return "ERROR: The active composition changed. Run Vocal Remover again.";
+
+  var originalLayer = null;
+  for (var i = 1; i <= comp.numLayers; i++) {
+    if (String(comp.layer(i).id) === String(payload.layerId)) {
+      originalLayer = comp.layer(i);
+      break;
+    }
+  }
+  if (!originalLayer) return "ERROR: The selected audio layer could no longer be found.";
+
+  var vocalsFile = new File(payload.vocalsPath);
+  var instrumentalFile = new File(payload.instrumentalPath);
+  var selectedStemFile = null;
+  if (payload.stemKind === "instrumental") selectedStemFile = instrumentalFile;
+  else if (payload.stemKind === "vocals") selectedStemFile = vocalsFile;
+  else if (payload.selectedStemPath) selectedStemFile = new File(payload.selectedStemPath);
+  if (selectedStemFile && !selectedStemFile.exists) return "ERROR: The selected separated stem file is missing.";
+  if (!selectedStemFile && (!vocalsFile.exists || !instrumentalFile.exists)) return "ERROR: One or both separated stem files are missing.";
+
+  var compIn = Number(payload.compIn);
+  var duration = Number(payload.duration);
+  if (!isFinite(compIn) || !isFinite(duration) || duration <= 0) return "ERROR: Invalid stem timing.";
+
+  app.beginUndoGroup("ToolKeeper: Import Vocal Separation Stems");
+  var created = [];
+  try {
+    try { originalLayer.mute = true; } catch (muteError) {}
+    try { originalLayer.audioEnabled = false; } catch (enableError) {}
+    try {
+      var muteProperty = originalLayer.property("ADBE Mute");
+      if (muteProperty) muteProperty.setValue(true);
+    } catch (mutePropertyError) {}
+    try {
+      var audioGroup = originalLayer.property("ADBE Audio Group");
+      if (audioGroup) {
+        var audioLevel = audioGroup.property("ADBE Audio Level");
+        if (audioLevel) {
+          try { audioLevel.setValue([-Infinity]); }
+          catch (levelError) { try { audioLevel.setValueAtTime(compIn, [-Infinity]); } catch (keyError) {} }
+        }
+      }
+    } catch (audioGroupError) {}
+
+    var mode = String(payload.mode || "both");
+    var stemFiles = selectedStemFile
+      ? [{ file: selectedStemFile, name: payload.stemKind === "instrumental" ? "Background" : payload.stemKind === "vocals" ? "Vocals" : String(payload.selectedStemName || "Selected Stem") }]
+      : [];
+    for (var stemIndex = 0; stemIndex < stemFiles.length; stemIndex++) {
+      var importOptions = new ImportOptions(stemFiles[stemIndex].file);
+      importOptions.importAs = ImportAsType.FOOTAGE;
+      var footage = app.project.importFile(importOptions);
+      footage.name = stemFiles[stemIndex].name;
+      var layer = comp.layers.add(footage);
+      layer.name = stemFiles[stemIndex].name;
+      layer.startTime = compIn;
+      layer.inPoint = compIn;
+      layer.outPoint = Math.min(comp.duration, compIn + duration);
+      created.push(layer);
+    }
+
+    try { originalLayer.mute = true; } catch (muteError) {}
+    try { originalLayer.audioEnabled = false; } catch (enableError) {}
+    try {
+      var muteProperty = originalLayer.property("ADBE Mute");
+      if (muteProperty) muteProperty.setValue(true);
+    } catch (mutePropertyError) {}
+    try {
+      var audioGroup = originalLayer.property("ADBE Audio Group");
+      if (audioGroup) {
+        var audioLevel = audioGroup.property("ADBE Audio Level");
+        if (audioLevel) {
+          try { audioLevel.setValue([-Infinity]); }
+          catch (levelError) { try { audioLevel.setValueAtTime(compIn, [-Infinity]); } catch (keyError) {} }
+        }
+      }
+    } catch (audioGroupError) {}
+  } catch (e) {
+    app.endUndoGroup();
+    return "ERROR: Could not import separated stems: " + e.toString();
+  }
+  app.endUndoGroup();
+  return "Imported " + created.length + " separated audio stems.";
 }
 
 function tkCreateCaptionTextLayers(encodedCaptions, expectedCompId, encodedTextStyle, letterCase, captionPosition, keepPunctuation) {
@@ -1335,112 +1850,4 @@ function tkTrimLayersToKeyframes() {
   if (skipped > 0) message += " Skipped " + skipped + " locked or unanimated layer(s).";
   if (failed > 0) message += " Failed on " + failed + " layer(s): " + failures.join(" | ");
   return message;
-}
-
-
-function tkGetDevBeatAudioContext(workAreaOnly) {
-  var comp = tkSelectedComp();
-  if (!comp) return { error: "Select a composition first." };
-  if (comp.selectedLayers.length !== 1) return { error: "Select exactly one audio layer in the timeline." };
-
-  var audio = comp.selectedLayers[0];
-  if (!audio.hasAudio) return { error: "The selected layer has no audio." };
-  if (audio.locked) return { error: "Unlock the selected audio layer first." };
-  if (audio.timeRemapEnabled) return { error: "Disable time remapping on the selected audio layer first." };
-
-  var source = audio.source;
-  var file = source && source.file;
-  if (!file || !file.fsName) return { error: "The selected audio layer must use a local audio or video file." };
-
-  var compStart = audio.inPoint;
-  var compEnd = audio.outPoint;
-  if (workAreaOnly) {
-    compStart = Math.max(compStart, comp.workAreaStart);
-    compEnd = Math.min(compEnd, comp.workAreaStart + comp.workAreaDuration);
-  }
-  if (compEnd <= compStart) return { error: "The selected audio layer has no audio in this range." };
-
-  var stretch = Number(audio.stretch);
-  if (!stretch) return { error: "Could not read the selected audio layer's stretch value." };
-  var sourceStart = (compStart - audio.startTime) * 100 / stretch;
-  var sourceEnd = (compEnd - audio.startTime) * 100 / stretch;
-  if (sourceEnd <= sourceStart) return { error: "Reverse audio playback is not supported." };
-
-  return {
-    path: file.fsName,
-    sourceStart: sourceStart,
-    sourceEnd: sourceEnd,
-    compStart: compStart,
-    compEnd: compEnd
-  };
-}
-
-function tkGetDevBeatAudioSelection() {
-  try {
-    var comp = tkSelectedComp();
-    if (!comp) return JSON.stringify({ name: "", error: "Select a composition" });
-    if (comp.selectedLayers.length !== 1) {
-      return JSON.stringify({ name: "", error: comp.selectedLayers.length ? "Select exactly one audio layer" : "Select one audio layer" });
-    }
-    var layer = comp.selectedLayers[0];
-    return JSON.stringify({ name: layer.name, hasAudio: !!layer.hasAudio });
-  } catch (error) {
-    return JSON.stringify({ name: "", error: error.toString() });
-  }
-}
-
-function tkGetDevBeatAudioInfo(workAreaOnly) {
-  try {
-    return JSON.stringify(tkGetDevBeatAudioContext(workAreaOnly));
-  } catch (error) {
-    return JSON.stringify({ error: error.toString() });
-  }
-}
-
-function tkWriteDevBeatMarkers(beatTimes, replaceExisting) {
-  try {
-    var context = tkGetDevBeatAudioContext(false);
-    if (context.error) return context.error;
-    if (!(beatTimes instanceof Array) || !beatTimes.length) return "No beat times were provided.";
-
-    var comp = tkSelectedComp();
-    var audio = comp.selectedLayers[0];
-    var marker = audio.property("ADBE Marker") || audio.property("Marker");
-    if (!marker) return "The selected audio layer has no marker property.";
-
-    tkBeginUndo("Add Beat Markers");
-    var nextNumber = 1;
-    if (replaceExisting) {
-      for (var removeIndex = marker.numKeys; removeIndex >= 1; removeIndex--) {
-        if (tkIsBeatMarker(marker.keyValue(removeIndex))) marker.removeKey(removeIndex);
-      }
-    } else {
-      for (var existingIndex = 1; existingIndex <= marker.numKeys; existingIndex++) {
-        var existing = marker.keyValue(existingIndex);
-        if (!tkIsBeatMarker(existing)) continue;
-        var existingNumber = Number(existing.comment);
-        if (existingNumber >= nextNumber) nextNumber = existingNumber + 1;
-      }
-    }
-
-    var frameDuration = 1 / comp.frameRate;
-    var added = 0;
-    for (var beatIndex = 0; beatIndex < beatTimes.length; beatIndex++) {
-      var beatTime = Math.round(Number(beatTimes[beatIndex]) / frameDuration) * frameDuration;
-      if (beatTime < context.compStart || beatTime > context.compEnd) continue;
-      var nearest = marker.numKeys ? marker.nearestKeyIndex(beatTime) : 0;
-      if (nearest && Math.abs(marker.keyTime(nearest) - beatTime) < frameDuration / 2) continue;
-
-      var value = new MarkerValue(String(nextNumber));
-      value.setParameters(["ToolKeeperBeat", "1"]);
-      marker.setValueAtTime(beatTime, value);
-      nextNumber++;
-      added++;
-    }
-    tkEndUndo();
-    return added ? "Added " + added + " beats to " + audio.name + "." : "No new beats were added.";
-  } catch (error) {
-    try { tkEndUndo(); } catch (undoError) {}
-    return "ERROR: " + error.toString();
-  }
 }

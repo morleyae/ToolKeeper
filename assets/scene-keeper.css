@@ -122,10 +122,10 @@ body {
 main { gap: 0; }
 
 .search-toggle {
-  width: 28px;
-  min-width: 28px;
-  height: 28px;
-  min-height: 28px;
+  width: 34px;
+  min-width: 34px;
+  height: 34px;
+  min-height: 34px;
   margin: auto 0;
   padding: 0;
 }
@@ -378,10 +378,10 @@ main { gap: 0; }
 
 .view-tabs {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr)) 28px;
-  height: 42px;
+  grid-template-columns: repeat(3, minmax(0, 1fr)) 44px;
+  height: 44px;
   margin: 0 -9px 6px;
-  padding: 4px 9px;
+  padding: 5px 9px;
   border-top: 1px solid #414141;
   border-bottom: 1px solid #414141;
   background: #1b1b1b;
@@ -390,7 +390,7 @@ main { gap: 0; }
 .view-tab {
   display: flex;
   min-width: 0;
-  height: 32px;
+  height: 34px;
   align-items: center;
   justify-content: center;
   gap: 5px;

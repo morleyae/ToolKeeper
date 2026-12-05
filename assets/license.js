@@ -200,7 +200,12 @@
   function getDeviceId() {
     var deviceId = getStored(SUITE_DEVICE);
     if (deviceId) return deviceId;
-    var bytes = window.crypto.getRandomValues(new Uint8Array(24));
+    var bytes = new Uint8Array(24);
+    if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+      window.crypto.getRandomValues(bytes);
+    } else {
+      for (var i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+    }
     deviceId = Array.from(bytes, function (byte) { return byte.toString(16).padStart(2, "0"); }).join("");
     setStored(SUITE_DEVICE, deviceId);
     return deviceId;
@@ -214,8 +219,87 @@
     if (status === 409) return "This license key is already activated on another device. Message morley.ae on Discord to reset it.";
     if (status === 429) return "The license service is rate limiting requests. Wait a few minutes and retry.";
     if (status >= 500) return "The license service is temporarily unavailable. Retry in a few minutes.";
-    if (status === 408 || status === 0) return "Could not reach the license server. Check your internet connection and retry.";
+    if (status === 408) return "The license server timed out. Check your internet connection and retry.";
+    if (status === 0 && message && message !== "Could not reach the license server." && message !== "The license server did not respond in time.") return "Could not reach the license server: " + message;
+    if (status === 0) return "Could not reach the license server. Check your internet connection and retry.";
     return message;
+  }
+
+  function macNativeCurlRequest(path, body) {
+    return new Promise(function (resolve, reject) {
+      if (!/Mac/i.test(navigator.platform || "")) {
+        reject(Object.assign(new Error("Native macOS curl fallback is unavailable on this platform."), { status: 0 }));
+        return;
+      }
+      var cepNode = window.cep_node || (typeof cep_node !== "undefined" ? cep_node : null);
+      if (!cepNode || typeof cepNode.require !== "function") {
+        reject(Object.assign(new Error("CEP Node runtime is unavailable for the native license request."), { status: 0 }));
+        return;
+      }
+      var childProcess;
+      try { childProcess = cepNode.require("child_process"); }
+      catch (error) {
+        reject(Object.assign(new Error("Could not load the native license process: " + error.message), { status: 0 }));
+        return;
+      }
+      var settled = false;
+      var stdout = "";
+      var stderr = "";
+      var args = [
+        "-sS", "--max-time", "20",
+        "-H", "Content-Type: application/json",
+        "-H", "Accept: application/json",
+        "-X", "POST",
+        "--data-binary", JSON.stringify(body),
+        "-w", "\n__TK_STATUS__:%{http_code}",
+        apiBaseUrl + path
+      ];
+      var child;
+      try { child = childProcess.spawn("/usr/bin/curl", args, { stdio: ["ignore", "pipe", "pipe"] }); }
+      catch (error) {
+        reject(Object.assign(new Error("Could not start native curl: " + error.message), { status: 0 }));
+        return;
+      }
+      if (!child || !child.stdout || !child.stderr) {
+        reject(Object.assign(new Error("Native curl could not capture a license response."), { status: 0 }));
+        return;
+      }
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      child.stdout.on("data", function (chunk) { stdout += String(chunk || ""); });
+      child.stderr.on("data", function (chunk) { stderr += String(chunk || ""); });
+      child.on("error", function (error) {
+        if (settled) return;
+        settled = true;
+        reject(Object.assign(new Error("Native curl failed: " + error.message), { status: 0 }));
+      });
+      child.on("close", function (exitCode) {
+        if (settled) return;
+        settled = true;
+        var match = stdout.match(/\n__TK_STATUS__(?::)(\d{3})\s*$/);
+        var status = match ? Number(match[1]) : 0;
+        var responseText = match ? stdout.replace(/\n__TK_STATUS__:\d{3}\s*$/, "") : stdout;
+        if (exitCode !== 0) {
+          var detail = String(stderr || "").trim().replace(/\s+/g, " ").slice(0, 300);
+          reject(Object.assign(new Error(detail ? "Native curl failed: " + detail : "Native curl exited with code " + exitCode), { status: status || 0 }));
+          return;
+        }
+        var response;
+        try { response = JSON.parse(responseText); }
+        catch (error) {
+          var parseError = new Error("The license server returned an invalid response.");
+          parseError.status = status;
+          reject(parseError);
+          return;
+        }
+        if (status >= 200 && status < 300) resolve(response);
+        else {
+          var requestError = new Error(response.error || "License check failed (" + status + ").");
+          requestError.status = status || 0;
+          reject(requestError);
+        }
+      });
+    });
   }
 
   function request(path, body) {
@@ -240,8 +324,17 @@
           reject(requestError);
         }
       };
-      xhr.onerror = function () { var networkError = new Error("Could not reach the license server."); networkError.status = 0; reject(networkError); };
-      xhr.ontimeout = function () { var timeoutError = new Error("The license server did not respond in time."); timeoutError.status = 408; reject(timeoutError); };
+      var retryNative = function (originalError) {
+        macNativeCurlRequest(path, body).then(resolve).catch(function (nativeError) {
+          reject(nativeError.status ? nativeError : originalError);
+        });
+      };
+      xhr.onerror = function () {
+        retryNative(Object.assign(new Error("Could not reach the license server."), { status: 0 }));
+      };
+      xhr.ontimeout = function () {
+        retryNative(Object.assign(new Error("The license server did not respond in time."), { status: 408 }));
+      };
       xhr.send(JSON.stringify(body));
     });
   }
@@ -264,7 +357,7 @@
     var licenseKey = getStored(SUITE_KEY);
     if (!licenseKey) {
       setStatus("No license activated on this installation.", false);
-      showGate("Enter your license key to activate ToolKeeper and SceneKeeper on this installation.", true);
+      showGate("Enter your license key to activate " + extensionName + " on this installation.", true);
       announceReady();
       return;
     }
@@ -285,7 +378,7 @@
         return;
       }
       setStatus(describeError(error), true);
-      showGate("Enter a valid license key to activate ToolKeeper and SceneKeeper.", true);
+      showGate("Enter a valid license key to activate " + extensionName + " on this installation.", true);
     }
   }
 
@@ -329,7 +422,7 @@
   if (manage) manage.addEventListener("click", function () {
     var settingsDialog = document.getElementById("settings-dialog") || document.getElementById("settings-modal");
     if (settingsDialog && typeof settingsDialog.close === "function" && settingsDialog.open) settingsDialog.close();
-    showGate("Enter a license key to activate or verify ToolKeeper and SceneKeeper.", !licensed);
+    showGate("Enter a license key to activate or verify " + extensionName + " on this installation.", !licensed);
   });
 
   if (!/^https:\/\/[^/\s]+(?:\/|$)/i.test(apiBaseUrl)) {
@@ -346,4 +439,5 @@
   };
   if (extensionName === "ToolKeeper") window.ToolKeeperLicense = publicApi;
   if (extensionName === "SceneKeeper") window.SceneKeeperLicense = publicApi;
+  if (extensionName === "SequenceKeeper") window.SequenceKeeperLicense = publicApi;
 })();
